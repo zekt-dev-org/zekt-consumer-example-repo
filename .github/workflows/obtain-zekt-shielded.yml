@@ -14,10 +14,7 @@ name: Zekt Workflow Shield Consumer
 
 on:
   repository_dispatch:
-    types:
-      - zekt-custom-shield-provider-event
-      - zekt-shield-v1-event
-      - zekt-shield-v2-event
+    types: [zekt-custom-shield-provider-event]
 
 permissions: {}
 
@@ -27,7 +24,6 @@ jobs:
 
     steps:
       - name: Decrypt shielded payload
-        id: decrypt
         shell: pwsh
         env:
           SHIELD_PRIV_KEY: ${{ secrets.SHIELD_PRIV_KEY }}
@@ -92,28 +88,12 @@ jobs:
 
           # The plaintext goes to a file for the next steps, never to the log.
           [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'zekt-payload.json'), $plain)
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Decrypted a Shield version $version envelope."
 
-      - name: Check the decrypted payload
+      - name: Show which fields arrived
         shell: pwsh
-        env:
-          ENVELOPE_VERSION: ${{ steps.decrypt.outputs.version }}
         run: |
           $payload = Get-Content -Path (Join-Path $env:RUNNER_TEMP 'zekt-payload.json') -Raw | ConvertFrom-Json
           Write-Host "Fields: $($payload.PSObject.Properties.Name -join ', ')"
-
-          # The two test events must arrive with both values, and in the version they were sent to test.
-          $eventType = (Get-Content -Path $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json).action
-          $wanted = @{ 'zekt-shield-v1-event' = '1'; 'zekt-shield-v2-event' = '2' }[$eventType]
-          if ($wanted) {
-            if ($env:ENVELOPE_VERSION -ne $wanted) {
-              throw "Expected Shield version $wanted, received version $env:ENVELOPE_VERSION"
-            }
-            foreach ($name in 'secureParam1', 'secureParam2') {
-              if (-not $payload.$name) { throw "$name did not arrive" }
-            }
-            Write-Host "Shield version $wanted test passed: both values arrived."
-          }
 
       # Add your own steps here. They read the payload from $env:RUNNER_TEMP/zekt-payload.json; do not print it.

@@ -1,0 +1,92 @@
+# Receives the event of the provider service "Zekt Shield v1" and decrypts it.
+#
+# A version 1 envelope has no "version" and no "aad" field: it is not bound to the event it was sent with.
+# The service always sends version 1, so any other version fails this workflow. A provider that lets zekt-action choose
+# can send either version: obtain-zekt-shielded.yml shows one step that reads both.
+#
+# Secret:   SHIELD_PRIV_KEY   the private key (PEM) of the public key uploaded in Zekt
+# Variable: ZEKT_ACCOUNT_ID   your Zekt account id (Customer ID on your Profile, such as cust-000003). Only needed when
+#                             an event is encrypted for more than one account.
+#
+# This repository's logs are public: nothing decrypted is printed, only field names.
+name: Zekt Shield v1 Consumer
+
+on:
+  repository_dispatch:
+    types: [zekt-shield-v1-event]
+
+permissions: {}
+
+jobs:
+  handle-shield-v1-event:
+    name: Decrypt Shield v1 event
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Decrypt Shield v1 payload
+        shell: pwsh
+        env:
+          SHIELD_PRIV_KEY: ${{ secrets.SHIELD_PRIV_KEY }}
+          ZEKT_ACCOUNT_ID: ${{ vars.ZEKT_ACCOUNT_ID }}
+        run: |
+          # The event is read from its file. Written into the script as an expression, a sender's text could run as code.
+          $received = Get-Content -Path $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          $envelope = $received.client_payload.zekt.payload
+
+          if ($envelope.type -ne 'zekt-shield-envelope') { throw 'The payload is not a Shield envelope' }
+          if ($null -ne $envelope.version) { throw "Expected Shield version 1, received version $($envelope.version)" }
+
+          # Every recipient has its own wrapped key, so ours must be found by account id when there are several.
+          $recipients = @($envelope.recipients.PSObject.Properties.Name)
+          $accountId  = $env:ZEKT_ACCOUNT_ID
+          if (-not $accountId) {
+            if ($recipients.Count -ne 1) {
+              throw "The event is encrypted for $($recipients.Count) accounts: set the variable ZEKT_ACCOUNT_ID"
+            }
+            $accountId = $recipients[0]
+          }
+          if ($accountId -notin $recipients) { throw 'The event is not encrypted for this account' }
+
+          $privFile = [IO.Path]::GetTempFileName()
+          $wrapFile = [IO.Path]::GetTempFileName()
+          $keyFile  = [IO.Path]::GetTempFileName()
+          try {
+            $env:SHIELD_PRIV_KEY | Set-Content -Path $privFile -NoNewline
+            [IO.File]::WriteAllBytes($wrapFile, [Convert]::FromBase64String($envelope.recipients.$accountId))
+
+            # RSA-OAEP-SHA256 unwraps the 32-byte AES key
+            openssl pkeyutl -decrypt -inkey $privFile `
+              -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 `
+              -in $wrapFile -out $keyFile
+            if ($LASTEXITCODE -ne 0) { throw 'The private key does not fit the key this event was encrypted for' }
+            $aesKey = [IO.File]::ReadAllBytes($keyFile)
+          } finally {
+            Remove-Item $privFile, $wrapFile, $keyFile -Force -ErrorAction SilentlyContinue
+          }
+
+          # AES-256-GCM decrypts the payload, and fails when the ciphertext was changed.
+          $ciphertext = [Convert]::FromBase64String($envelope.ciphertext)
+          $plain      = New-Object byte[] $ciphertext.Length
+          $aesGcm     = [System.Security.Cryptography.AesGcm]::new($aesKey, 16)
+          $aesGcm.Decrypt(
+            [Convert]::FromBase64String($envelope.iv),
+            $ciphertext,
+            [Convert]::FromBase64String($envelope.authTag),
+            $plain)
+          $aesGcm.Dispose()
+
+          # The plaintext goes to a file for the next steps, never to the log.
+          [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'zekt-payload.json'), $plain)
+          Write-Host 'Decrypted a Shield version 1 envelope.'
+
+      - name: Check both secured values arrived
+        shell: pwsh
+        run: |
+          $payload = Get-Content -Path (Join-Path $env:RUNNER_TEMP 'zekt-payload.json') -Raw | ConvertFrom-Json
+          Write-Host "Fields: $($payload.PSObject.Properties.Name -join ', ')"
+          foreach ($name in 'secureParam1', 'secureParam2') {
+            if (-not $payload.$name) { throw "$name did not arrive" }
+          }
+          Write-Host 'Shield version 1 test passed: both values arrived.'
+
+      # Add your own steps here. They read the payload from $env:RUNNER_TEMP/zekt-payload.json; do not print it.
