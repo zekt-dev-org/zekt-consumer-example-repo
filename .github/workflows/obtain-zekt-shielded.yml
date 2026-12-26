@@ -1,110 +1,119 @@
+# Receives Shield-encrypted events and decrypts them, whichever envelope version they carry.
+#
+# The sender chooses the version, and it can differ from one event to the next, so one step reads both:
+#   version 1: no "version" field in the envelope
+#   version 2: also authenticates the event type and run it was encrypted for ("aad"). The step compares them with the
+#              event that arrived, so an envelope copied into another event is refused.
+#
+# Secret:   SHIELD_PRIV_KEY   the private key (PEM) of the public key uploaded in Zekt
+# Variable: ZEKT_ACCOUNT_ID   your Zekt account id (Customer ID on your Profile, such as cust-000003). Only needed when
+#                             an event is encrypted for more than one account.
+#
+# This repository's logs are public: nothing decrypted is printed, only field names.
 name: Zekt Workflow Shield Consumer
 
 on:
   repository_dispatch:
-    types: [zekt-custom-shield-provider-event]
+    types:
+      - zekt-custom-shield-provider-event
+      - zekt-shield-v1-event
+      - zekt-shield-v2-event
+
+permissions: {}
 
 jobs:
   handle-zekt-event:
     runs-on: ubuntu-latest
-    
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Display event information
-        shell: pwsh
-        run: |
-          $event = '${{ toJson(github.event) }}' | ConvertFrom-Json
-          Write-Host "Full Event Object:" -ForegroundColor Cyan
-          Write-Host ($event | ConvertTo-Json -Depth 10)
-
       - name: Decrypt shielded payload
         id: decrypt
         shell: pwsh
         env:
-          PRIVATE_KEY: ${{ secrets.SHIELD_PRIV_KEY }}
+          SHIELD_PRIV_KEY: ${{ secrets.SHIELD_PRIV_KEY }}
+          ZEKT_ACCOUNT_ID: ${{ vars.ZEKT_ACCOUNT_ID }}
         run: |
-          $event    = '${{ toJson(github.event) }}' | ConvertFrom-Json
-          $envelope = $event.client_payload.zekt.payload
+          # The event is read from its file. Written into the script as an expression, a sender's text could run as code.
+          $received = Get-Content -Path $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          $envelope = $received.client_payload.zekt.payload
 
-          Write-Host "=== DEBUG: Event Structure ===" -ForegroundColor Cyan
-          Write-Host "envelope.type       : $($envelope.type)"
-          Write-Host "envelope.iv length  : $($envelope.iv.Length)"
-          Write-Host "envelope.ciphertext : $($envelope.ciphertext.Substring(0, [Math]::Min(60, $envelope.ciphertext.Length)))..."
-          Write-Host "recipients count    : $(@($envelope.recipients.PSObject.Properties).Count)"
+          if ($envelope.type -ne 'zekt-shield-envelope') { throw 'The payload is not a Shield envelope' }
+          $version = $envelope.version ?? 1
+          if ($version -notin 1, 2) { throw 'This step cannot read this Shield envelope version' }
 
-          if ($envelope.type -ne 'zekt-shield-envelope') {
-            Write-Host "ERROR: Unexpected envelope type: $($envelope.type)" -ForegroundColor Red
-            exit 1
+          # Every recipient has its own wrapped key, so ours must be found by account id when there are several.
+          $recipients = @($envelope.recipients.PSObject.Properties.Name)
+          $accountId  = $env:ZEKT_ACCOUNT_ID
+          if (-not $accountId) {
+            if ($recipients.Count -ne 1) {
+              throw "The event is encrypted for $($recipients.Count) accounts: set the variable ZEKT_ACCOUNT_ID"
+            }
+            $accountId = $recipients[0]
           }
-
-          # Single dispatch = exactly one recipient entry; no consumer ID secret needed
-          $recipientEntry = $envelope.recipients.PSObject.Properties | Select-Object -First 1
-          $consumerId     = $recipientEntry.Name
-          $wrappedKey     = $recipientEntry.Value
-          Write-Host "Decrypting for consumer: $consumerId" -ForegroundColor Cyan
+          if ($accountId -notin $recipients) { throw 'The event is not encrypted for this account' }
 
           $privFile = [IO.Path]::GetTempFileName()
           $wrapFile = [IO.Path]::GetTempFileName()
           $keyFile  = [IO.Path]::GetTempFileName()
-
           try {
-            $env:PRIVATE_KEY | Set-Content -Path $privFile -NoNewline -Encoding ASCII
-            [IO.File]::WriteAllBytes($wrapFile, [Convert]::FromBase64String($wrappedKey))
+            $env:SHIELD_PRIV_KEY | Set-Content -Path $privFile -NoNewline
+            [IO.File]::WriteAllBytes($wrapFile, [Convert]::FromBase64String($envelope.recipients.$accountId))
 
-            # Step 1: RSA-OAEP-SHA256 → raw 32-byte AES key
-            $opensslOut = openssl pkeyutl -decrypt -inkey $privFile `
+            # RSA-OAEP-SHA256 unwraps the 32-byte AES key
+            openssl pkeyutl -decrypt -inkey $privFile `
               -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 `
-              -in $wrapFile -out $keyFile 2>&1
-
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "ERROR: RSA unwrap failed: $opensslOut" -ForegroundColor Red
-              exit 1
-            }
-
+              -in $wrapFile -out $keyFile
+            if ($LASTEXITCODE -ne 0) { throw 'The private key does not fit the key this event was encrypted for' }
             $aesKey = [IO.File]::ReadAllBytes($keyFile)
-            Write-Host "AES key length: $($aesKey.Length) bytes" -ForegroundColor Yellow
-
-            # Step 2: AES-256-GCM decrypt
-            $ciphertext = [Convert]::FromBase64String($envelope.ciphertext)
-            $plainBytes = New-Object byte[] $ciphertext.Length
-            $aesGcm     = [System.Security.Cryptography.AesGcm]::new($aesKey, 16)
-
-            $aesGcm.Decrypt(
-              [Convert]::FromBase64String($envelope.iv),
-              $ciphertext,
-              [Convert]::FromBase64String($envelope.authTag),
-              $plainBytes
-            )
-            $aesGcm.Dispose()
-
-            $decryptedPayload = [System.Text.Encoding]::UTF8.GetString($plainBytes)
-
-            Write-Host "`n=== Decryption Successful ===" -ForegroundColor Green
-            Write-Host ($decryptedPayload | ConvertFrom-Json | ConvertTo-Json -Depth 10)
-
           } finally {
             Remove-Item $privFile, $wrapFile, $keyFile -Force -ErrorAction SilentlyContinue
           }
 
-          # Export for subsequent steps
-          "DECRYPTED_PAYLOAD<<EOF" >> $env:GITHUB_OUTPUT
-          $decryptedPayload >> $env:GITHUB_OUTPUT
-          "EOF" >> $env:GITHUB_OUTPUT
+          # AES-256-GCM decrypts the payload. Version 2 passes its aad, so a changed aad fails here.
+          $ciphertext = [Convert]::FromBase64String($envelope.ciphertext)
+          $plain      = New-Object byte[] $ciphertext.Length
+          [byte[]]$aad = if ($version -eq 2) { [Convert]::FromBase64String($envelope.aad) } else { @() }
+          $aesGcm     = [System.Security.Cryptography.AesGcm]::new($aesKey, 16)
+          $aesGcm.Decrypt(
+            [Convert]::FromBase64String($envelope.iv),
+            $ciphertext,
+            [Convert]::FromBase64String($envelope.authTag),
+            $plain, $aad)
+          $aesGcm.Dispose()
 
-      - name: Use decrypted payload
+          # Version 2 names the event it was encrypted for: refuse it when it arrived as another one.
+          if ($version -eq 2) {
+            $expected = @{ eventType = $received.action; workflowRunId = "$($received.client_payload.workflow_run.id)" }
+            $actual   = [Text.Encoding]::UTF8.GetString($aad) | ConvertFrom-Json
+            foreach ($name in $expected.Keys) {
+              if (-not $expected[$name] -or $actual.$name -cne $expected[$name]) { throw "Shield envelope: wrong $name" }
+            }
+          }
+
+          # The plaintext goes to a file for the next steps, never to the log.
+          [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'zekt-payload.json'), $plain)
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Decrypted a Shield version $version envelope."
+
+      - name: Check the decrypted payload
         shell: pwsh
         env:
-          # Passed through env, not inlined: a quote in the payload would break the script.
-          DECRYPTED_PAYLOAD: ${{ steps.decrypt.outputs.DECRYPTED_PAYLOAD }}
+          ENVELOPE_VERSION: ${{ steps.decrypt.outputs.version }}
         run: |
-          $payload = $env:DECRYPTED_PAYLOAD | ConvertFrom-Json
-          Write-Host "Environment: $($payload.environment)"
+          $payload = Get-Content -Path (Join-Path $env:RUNNER_TEMP 'zekt-payload.json') -Raw | ConvertFrom-Json
+          Write-Host "Fields: $($payload.PSObject.Properties.Name -join ', ')"
 
-      - name: Process Zekt workflow completion
-        shell: pwsh
-        run: |
-          Write-Host "Processing provider-test-event ..." -ForegroundColor Green
-          # Add your custom processing logic here
-          Write-Host "Workflow completed successfully!" -ForegroundColor Green
+          # The two test events must arrive with both values, and in the version they were sent to test.
+          $eventType = (Get-Content -Path $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json).action
+          $wanted = @{ 'zekt-shield-v1-event' = '1'; 'zekt-shield-v2-event' = '2' }[$eventType]
+          if ($wanted) {
+            if ($env:ENVELOPE_VERSION -ne $wanted) {
+              throw "Expected Shield version $wanted, received version $env:ENVELOPE_VERSION"
+            }
+            foreach ($name in 'secureParam1', 'secureParam2') {
+              if (-not $payload.$name) { throw "$name did not arrive" }
+            }
+            Write-Host "Shield version $wanted test passed: both values arrived."
+          }
+
+      # Add your own steps here. They read the payload from $env:RUNNER_TEMP/zekt-payload.json; do not print it.
